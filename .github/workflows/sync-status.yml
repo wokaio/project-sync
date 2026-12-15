@@ -55,6 +55,7 @@ jobs:
           PROJECTS: "3 9 11 12"
           ITERATIONS: ${{ inputs.iterations || '5' }}
           INTERVAL: "60"
+          ADD_PULL_REQUESTS: "true"
         run: python3 scripts/sync-status.py
 
       # A dry run must not advance the snapshot, or changes it saw would never

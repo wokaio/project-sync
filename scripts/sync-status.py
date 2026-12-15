@@ -6,7 +6,8 @@ the org since the last pass and adds them to every project their repository
 is linked to (a repository's Projects tab -> Link a project). A new issue
 that already has a status gets the matching board Status, but only while
 the card is empty or on the default "To Do", so a card someone already
-moved is left alone. Items removed from a board are not re-added, since
+moved is left alone. A new card without a sprint goes into the sprint
+running today. Items removed from a board are not re-added, since
 only newly created ones are considered.
 
 Sprints: on the first pass of each week (Monday, Vietnam time), every open
@@ -133,6 +134,14 @@ query($org: String!) {
         id number closed
         field(name: "Status") {
           ... on ProjectV2SingleSelectField { id options { id name } }
+        }
+        fields(first: 50) {
+          nodes {
+            ... on ProjectV2IterationField {
+              id name
+              configuration { iterations { id startDate duration } }
+            }
+          }
         }
         repositories(first: 100) { nodes { nameWithOwner } }
       }
@@ -345,6 +354,31 @@ def iso(moment):
     return moment.strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
+ITEM_SPRINT_QUERY = """
+query($item: ID!) {
+  node(id: $item) {
+    ... on ProjectV2Item {
+      fieldValueByName(name: "Sprint") {
+        ... on ProjectV2ItemFieldIterationValue { iterationId }
+      }
+    }
+  }
+}"""
+
+
+def current_sprint(project):
+    """The project's Sprint field and the sprint running today, if any."""
+    field = next((f for f in project["fields"]["nodes"] if f.get("name") == "Sprint"), None)
+    if not field:
+        return None, None
+    today = datetime.now(SPRINT_TZ).date()
+    for sprint in field["configuration"]["iterations"]:
+        start = date.fromisoformat(sprint["startDate"])
+        if start <= today < start + timedelta(days=sprint["duration"]):
+            return field, sprint
+    return field, None
+
+
 def add_pass(state):
     """Add issues/PRs created since the last pass to their linked projects."""
     now = datetime.now(timezone.utc)
@@ -387,6 +421,12 @@ def add_pass(state):
                 if stage and untouched and BOARD_STAGE.get(board) != stage and target in options:
                     graphql(SET_BOARD, project=project["id"], item=item["id"],
                             field=project["field"]["id"], option=options[target])
+                # Put the card in the running sprint unless someone already chose one.
+                sprint_field, sprint = current_sprint(project)
+                if sprint and stage != "done" and not graphql(
+                        ITEM_SPRINT_QUERY, item=item["id"])["node"]["fieldValueByName"]:
+                    graphql(SET_ITEM_SPRINT, project=project["id"], item=item["id"],
+                            field=sprint_field["id"], iteration=sprint["id"])
             state["done"][content["id"]] = iso(now)
 
     # Forget handled items once they fall out of the look-back window.

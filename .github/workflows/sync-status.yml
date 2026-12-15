@@ -1,10 +1,11 @@
 name: Sync project Status and issue status
 
+# Each run makes one pass a minute, then dispatches the next run, so passes
+# continue back to back. GitHub's schedule is unreliable at short intervals;
+# it only restarts the chain if it ever breaks.
 on:
-  # GitHub runs schedules at most every 5 minutes; each run makes one pass a
-  # minute, so a change is copied within about a minute.
   schedule:
-    - cron: "*/5 * * * *"
+    - cron: "*/15 * * * *"
   workflow_dispatch:
     inputs:
       dry_run:
@@ -14,10 +15,18 @@ on:
       iterations:
         description: Passes in this run, one a minute
         default: "1"
+      chain:
+        description: Dispatch the next run when this one ends
+        type: boolean
+        default: false
 
 concurrency:
   group: sync-status
   cancel-in-progress: false
+
+permissions:
+  actions: write
+  contents: read
 
 jobs:
   sync:
@@ -28,6 +37,7 @@ jobs:
       # Manual runs use the input. Scheduled runs stay dry until the repo
       # variable SYNC_DRY_RUN is set to "false".
       DRY_RUN: ${{ github.event_name == 'workflow_dispatch' && format('{0}', inputs.dry_run) || vars.SYNC_DRY_RUN || 'true' }}
+      CHAIN: ${{ github.event_name == 'schedule' || inputs.chain }}
     steps:
       - uses: actions/checkout@v4
 
@@ -54,3 +64,23 @@ jobs:
         with:
           path: state
           key: snapshot-${{ github.run_id }}
+
+      # Runs after the snapshot is saved so the next run starts from it.
+      - name: Dispatch next run
+        if: "!cancelled() && env.CHAIN == 'true' && env.DRY_RUN != 'true'"
+        env:
+          GH_TOKEN: ${{ github.token }}
+          JOB_STATUS: ${{ job.status }}
+        run: |
+          # Another run already waiting means the chain continues there.
+          others=$(gh run list -R "$GITHUB_REPOSITORY" -w sync-status.yml --limit 20 \
+            --json databaseId,status \
+            --jq "[.[] | select(.databaseId != $GITHUB_RUN_ID and (.status == \"queued\" or .status == \"pending\" or .status == \"waiting\" or .status == \"requested\"))] | length")
+          if [ "$others" != "0" ]; then
+            echo "A run is already queued; not dispatching another."
+            exit 0
+          fi
+          # Back off after a failure so a persistent error doesn't spin.
+          if [ "$JOB_STATUS" != "success" ]; then sleep 60; fi
+          gh workflow run sync-status.yml -R "$GITHUB_REPOSITORY" --ref "$GITHUB_REF_NAME" \
+            -f dry_run=false -f iterations=5 -f chain=true

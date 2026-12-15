@@ -1,0 +1,56 @@
+name: Sync project Status and issue status
+
+on:
+  # GitHub runs schedules at most every 5 minutes; each run makes one pass a
+  # minute, so a change is copied within about a minute.
+  schedule:
+    - cron: "*/5 * * * *"
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: Log planned changes without writing
+        type: boolean
+        default: true
+      iterations:
+        description: Passes in this run, one a minute
+        default: "1"
+
+concurrency:
+  group: sync-status
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      SNAPSHOT: state/snapshot.json
+      # Manual runs use the input. Scheduled runs stay dry until the repo
+      # variable SYNC_DRY_RUN is set to "false".
+      DRY_RUN: ${{ github.event_name == 'workflow_dispatch' && format('{0}', inputs.dry_run) || vars.SYNC_DRY_RUN || 'true' }}
+    steps:
+      - uses: actions/checkout@v4
+
+      # The snapshot holds only opaque item IDs and stage names.
+      - uses: actions/cache/restore@v4
+        with:
+          path: state
+          key: snapshot-${{ github.run_id }}
+          restore-keys: snapshot-
+
+      - name: Sync
+        env:
+          GH_TOKEN: ${{ secrets.ADD_TO_PROJECT_PAT }}
+          ORG: wokaio
+          PROJECTS: "3 9 11 12"
+          ITERATIONS: ${{ inputs.iterations || '5' }}
+          INTERVAL: "60"
+        run: python3 scripts/sync-status.py
+
+      # A dry run must not advance the snapshot, or changes it saw would never
+      # be copied once writing is turned on.
+      - if: always() && env.DRY_RUN != 'true' && hashFiles('state/snapshot.json') != ''
+        uses: actions/cache/save@v4
+        with:
+          path: state
+          key: snapshot-${{ github.run_id }}

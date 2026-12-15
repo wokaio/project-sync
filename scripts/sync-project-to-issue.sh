@@ -12,12 +12,15 @@
 #   PROJECTS          space-separated project numbers
 #   LOOKBACK_MINUTES  only items whose Status changed within this window (default: 20)
 #   DRY_RUN           "true" logs planned changes without writing (default: true)
+#   VERBOSE           "true" logs each issue; leave off where logs are public,
+#                     since refs and statuses of private repos would show (default: false)
 set -euo pipefail
 
 ORG=${ORG:-wokaio}
 PROJECTS=${PROJECTS:?set PROJECTS, e.g. "3 9 11 12"}
 LOOKBACK_MINUTES=${LOOKBACK_MINUTES:-20}
 DRY_RUN=${DRY_RUN:-true}
+VERBOSE=${VERBOSE:-false}
 
 since=$(date -u -d "-${LOOKBACK_MINUTES} minutes" +%Y-%m-%dT%H:%M:%SZ 2>/dev/null \
   || date -u -v-"${LOOKBACK_MINUTES}"M +%Y-%m-%dT%H:%M:%SZ)
@@ -72,10 +75,13 @@ for number in $PROJECTS; do
           (.content.repository.planningStatuses.nodes[] | select(.name == $want) | .id) ]
       | @tsv')
 
+  project_changed=0
   while IFS=$'\t' read -r issue_id ref project_status issue_status want status_id; do
     [ -n "$issue_id" ] || continue
-    echo "project $number $ref: board '$project_status', issue '$issue_status' -> '$want'"
-    changed=$((changed + 1))
+    if [ "$VERBOSE" = "true" ]; then
+      echo "project $number $ref: board '$project_status', issue '$issue_status' -> '$want'"
+    fi
+    project_changed=$((project_changed + 1))
     if [ "$DRY_RUN" != "true" ]; then
       gh api graphql -f query='
         mutation($issue: ID!, $status: ID!) {
@@ -83,6 +89,8 @@ for number in $PROJECTS; do
         }' -f issue="$issue_id" -f status="$status_id" >/dev/null
     fi
   done <<< "$rows"
+  echo "project $number: $project_changed issue(s)"
+  changed=$((changed + project_changed))
 done
 
 echo "$changed issue(s) $([ "$DRY_RUN" = "true" ] && echo "would change" || echo "changed")"

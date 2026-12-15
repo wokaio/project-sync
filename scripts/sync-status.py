@@ -9,6 +9,14 @@ the card is empty or on the default "To Do", so a card someone already
 moved is left alone. Items removed from a board are not re-added, since
 only newly created ones are considered.
 
+Sprints: on the first pass of each week (Monday, Vietnam time), every open
+project whose items changed during the past week gets the week's sprint if
+it has none yet ("Sprint N" -> "Sprint N+1", same length), and items of the
+sprint that just ended whose Status is not Done move to it. Done items stay
+in their sprint; items without a sprint are left alone. A project with no
+activity that week, or that never had a sprint, is skipped. Existing sprints
+keep their IDs, so no item loses its value.
+
 Syncing:
 
 People drag cards on the board; agents set the issue's repository status.
@@ -34,6 +42,8 @@ Env:
   PROJECTS       space-separated project numbers
   SNAPSHOT       snapshot file path (default: state/snapshot.json)
   ADDED          auto-add state file path (default: state/added.json)
+  SPRINTS        sprint state file path (default: state/sprints.json)
+  TODAY          override today's date (YYYY-MM-DD) to test the sprint step
   ADD_PULL_REQUESTS  "true" also adds new pull requests (default: false; the
                  boards track issues, and PRs show through their linked issue)
   DRY_RUN        "true" logs planned changes without writing (default: true)
@@ -44,15 +54,19 @@ Env:
 """
 import json
 import os
+import re
 import sys
 import time
 import urllib.request
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 
 ORG = os.environ.get("ORG", "wokaio")
 PROJECTS = [int(p) for p in os.environ["PROJECTS"].split()]
 SNAPSHOT = os.environ.get("SNAPSHOT", "state/snapshot.json")
 ADDED = os.environ.get("ADDED", "state/added.json")
+SPRINTS = os.environ.get("SPRINTS", "state/sprints.json")
+TODAY = os.environ.get("TODAY")
+SPRINT_TZ = timezone(timedelta(hours=7))  # weeks start Monday 00:00 in Vietnam
 ADD_PULL_REQUESTS = os.environ.get("ADD_PULL_REQUESTS", "false") == "true"
 # Look back this far on every pass, skipping items already handled, so an
 # item created while a run was starting or failing is still picked up.
@@ -149,6 +163,75 @@ mutation($project: ID!, $content: ID!) {
         ... on ProjectV2ItemFieldSingleSelectValue { name }
       }
     }
+  }
+}"""
+
+
+SPRINT_PROJECTS_QUERY = """
+query($org: String!) {
+  organization(login: $org) {
+    projectsV2(first: 50) {
+      nodes {
+        id number closed
+        fields(first: 50) {
+          nodes {
+          ... on ProjectV2IterationField {
+            id name
+            configuration {
+              duration
+              iterations { id title startDate duration }
+              completedIterations { id title startDate duration }
+            }
+          }
+          }
+        }
+      }
+    }
+  }
+}"""
+
+SPRINT_ITEMS_QUERY = """
+query($project: ID!, $after: String) {
+  node(id: $project) {
+    ... on ProjectV2 {
+      items(first: 100, after: $after) {
+        pageInfo { hasNextPage endCursor }
+        nodes {
+          id updatedAt isArchived
+          content {
+            ... on Issue { updatedAt }
+            ... on PullRequest { updatedAt }
+            ... on DraftIssue { updatedAt }
+          }
+          sprint: fieldValueByName(name: "Sprint") {
+            ... on ProjectV2ItemFieldIterationValue { iterationId }
+          }
+          status: fieldValueByName(name: "Status") {
+            ... on ProjectV2ItemFieldSingleSelectValue { name }
+          }
+        }
+      }
+    }
+  }
+}"""
+
+SET_SPRINTS = """
+mutation($field: ID!, $start: Date!, $duration: Int!, $iterations: [ProjectV2Iteration!]!) {
+  updateProjectV2Field(input: {fieldId: $field, iterationConfiguration: {
+      startDate: $start, duration: $duration, iterations: $iterations}}) {
+    projectV2Field {
+      ... on ProjectV2IterationField {
+        configuration { iterations { id startDate } }
+      }
+    }
+  }
+}"""
+
+SET_ITEM_SPRINT = """
+mutation($project: ID!, $item: ID!, $field: ID!, $iteration: String!) {
+  updateProjectV2ItemFieldValue(input: {projectId: $project, itemId: $item,
+      fieldId: $field, value: {iterationId: $iteration}}) {
+    clientMutationId
   }
 }"""
 
@@ -313,6 +396,70 @@ def add_pass(state):
     print(f"auto-add: {added} item(s) {'would be added' if DRY_RUN else 'added'}")
 
 
+def next_sprint_title(title, start):
+    match = re.match(r"^(.*?)(\d+)$", title)
+    return f"{match.group(1)}{int(match.group(2)) + 1}" if match else f"Sprint {start}"
+
+
+def sprint_pass(state):
+    """Start the week's sprint and carry unfinished items into it."""
+    today = date.fromisoformat(TODAY) if TODAY else datetime.now(SPRINT_TZ).date()
+    monday = today - timedelta(days=today.weekday())
+    week = monday.isoformat()
+    week_start = datetime.combine(monday - timedelta(days=7), datetime.min.time(), SPRINT_TZ)
+    active_since = iso(week_start.astimezone(timezone.utc))
+
+    for project in graphql(SPRINT_PROJECTS_QUERY, org=ORG)["organization"]["projectsV2"]["nodes"]:
+        field = next((f for f in project["fields"]["nodes"] if f.get("name") == "Sprint"), None)
+        if project["closed"] or not field or state.get(project["id"]) == week:
+            continue
+        config = field["configuration"]
+        sprints = config["completedIterations"] + config["iterations"]
+        current = next((i for i in sprints if i["startDate"] == week), None)
+        ended = max((i for i in sprints if i["startDate"] < week),
+                    key=lambda i: i["startDate"], default=None)
+        if ended is None or (date.fromisoformat(ended["startDate"])
+                             + timedelta(days=ended["duration"]) > monday):
+            state[project["id"]] = week  # never had a sprint, or one is still running
+            continue
+
+        items, after = [], None
+        while True:
+            page = graphql(SPRINT_ITEMS_QUERY, project=project["id"], after=after)["node"]["items"]
+            items += [i for i in page["nodes"] if not i["isArchived"]]
+            if not page["pageInfo"]["hasNextPage"]:
+                break
+            after = page["pageInfo"]["endCursor"]
+        active = any(max(i["updatedAt"], (i["content"] or {}).get("updatedAt") or "") >= active_since
+                     for i in items)
+        if not active:
+            print(f"sprint: project {project['number']}: no activity last week, skipped")
+            state[project["id"]] = week
+            continue
+
+        carry = [i for i in items
+                 if (i["sprint"] or {}).get("iterationId") == ended["id"]
+                 and BOARD_STAGE.get((i["status"] or {}).get("name")) != "done"]
+        title = current["title"] if current else next_sprint_title(ended["title"], week)
+        verb = "would" if DRY_RUN else "did"
+        print(f"sprint: project {project['number']}: {verb} "
+              f"{'use' if current else 'create'} {title!r}, move {len(carry)} item(s)")
+        if DRY_RUN:
+            continue
+        if not current:
+            keep = [{k: i[k] for k in ("id", "title", "startDate", "duration")} for i in sprints]
+            new = {"title": title, "startDate": week, "duration": config["duration"]}
+            result = graphql(SET_SPRINTS, field=field["id"],
+                             start=min(i["startDate"] for i in sprints),
+                             duration=config["duration"], iterations=keep + [new])
+            current = next(i for i in result["updateProjectV2Field"]["projectV2Field"]
+                           ["configuration"]["iterations"] if i["startDate"] == week)
+        for item in carry:
+            graphql(SET_ITEM_SPRINT, project=project["id"], item=item["id"],
+                    field=field["id"], iteration=current["id"])
+        state[project["id"]] = week
+
+
 def load_json(path):
     try:
         with open(path) as f:
@@ -328,11 +475,17 @@ def save_json(path, data):
 
 
 def main():
-    snapshot, added = load_json(SNAPSHOT), load_json(ADDED)
+    snapshot, added, sprints = load_json(SNAPSHOT), load_json(ADDED), load_json(SPRINTS)
     print(f"dry run: {DRY_RUN}, snapshot entries: {len(snapshot)}")
     for i in range(ITERATIONS):
         if i:
             time.sleep(INTERVAL)
+        if not i:
+            try:
+                sprint_pass(sprints)
+            except Exception as error:  # keep syncing even if the sprint step fails
+                print(f"sprint: failed: {error}")
+            save_json(SPRINTS, sprints)
         add_pass(added)
         save_json(ADDED, added)
         sync_pass(snapshot)

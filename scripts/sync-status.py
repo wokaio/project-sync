@@ -1,5 +1,15 @@
 #!/usr/bin/env python3
-"""Two-way sync between a GitHub Project's Status field and issue status.
+"""Add new issues/PRs to projects, and sync project Status with issue status.
+
+Adding: each pass finds issues (and, if enabled, pull requests) created in
+the org since the last pass and adds them to every project their repository
+is linked to (a repository's Projects tab -> Link a project). A new issue
+that already has a status gets the matching board Status, but only while
+the card is empty or on the default "To Do", so a card someone already
+moved is left alone. Items removed from a board are not re-added, since
+only newly created ones are considered.
+
+Syncing:
 
 People drag cards on the board; agents set the issue's repository status.
 Neither change records a usable timestamp (issue status has none), so each
@@ -23,6 +33,9 @@ Env:
   ORG            organization login (default: wokaio)
   PROJECTS       space-separated project numbers
   SNAPSHOT       snapshot file path (default: state/snapshot.json)
+  ADDED          auto-add state file path (default: state/added.json)
+  ADD_PULL_REQUESTS  "true" also adds new pull requests (default: false; the
+                 boards track issues, and PRs show through their linked issue)
   DRY_RUN        "true" logs planned changes without writing (default: true)
   ITERATIONS     passes per run (default: 1)
   INTERVAL       seconds between passes (default: 60)
@@ -34,10 +47,16 @@ import os
 import sys
 import time
 import urllib.request
+from datetime import datetime, timedelta, timezone
 
 ORG = os.environ.get("ORG", "wokaio")
 PROJECTS = [int(p) for p in os.environ["PROJECTS"].split()]
 SNAPSHOT = os.environ.get("SNAPSHOT", "state/snapshot.json")
+ADDED = os.environ.get("ADDED", "state/added.json")
+ADD_PULL_REQUESTS = os.environ.get("ADD_PULL_REQUESTS", "false") == "true"
+# Search results can lag behind creation; look back this far on every pass
+# and skip items already handled.
+ADD_OVERLAP_SECONDS = 600
 DRY_RUN = os.environ.get("DRY_RUN", "true") == "true"
 ITERATIONS = int(os.environ.get("ITERATIONS", "1"))
 INTERVAL = int(os.environ.get("INTERVAL", "60"))
@@ -89,6 +108,45 @@ mutation($project: ID!, $item: ID!, $field: ID!, $option: String!) {
 SET_ISSUE = """
 mutation($issue: ID!, $status: ID!) {
   setIssueStatus(input: {issueId: $issue, statusId: $status}) { issue { id } }
+}"""
+
+
+LINKED_QUERY = """
+query($org: String!) {
+  organization(login: $org) {
+    projectsV2(first: 50) {
+      nodes {
+        id number closed
+        field(name: "Status") {
+          ... on ProjectV2SingleSelectField { id options { id name } }
+        }
+        repositories(first: 100) { nodes { nameWithOwner } }
+      }
+    }
+  }
+}"""
+
+NEW_CONTENT_QUERY = """
+query($q: String!, $after: String) {
+  search(type: ISSUE, query: $q, first: 100, after: $after) {
+    pageInfo { hasNextPage endCursor }
+    nodes {
+      ... on Issue { id status { name } repository { nameWithOwner } }
+      ... on PullRequest { id repository { nameWithOwner } }
+    }
+  }
+}"""
+
+ADD_ITEM = """
+mutation($project: ID!, $content: ID!) {
+  addProjectV2ItemById(input: {projectId: $project, contentId: $content}) {
+    item {
+      id
+      fieldValueByName(name: "Status") {
+        ... on ProjectV2ItemFieldSingleSelectValue { name }
+      }
+    }
+  }
 }"""
 
 
@@ -197,20 +255,87 @@ def sync_pass(snapshot):
     print(f"{verb}: {totals['issue']} issue(s), {totals['board']} board item(s)")
 
 
-def main():
+def iso(moment):
+    return moment.strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def add_pass(state):
+    """Add issues/PRs created since the last pass to their linked projects."""
+    now = datetime.now(timezone.utc)
+    if "since" not in state:
+        state["since"], state["done"] = iso(now), {}
+        print("auto-add: starting from now")
+        return
+    since = datetime.strptime(state["since"], "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc)
+    window_start = iso(since - timedelta(seconds=ADD_OVERLAP_SECONDS))
+
+    projects_by_repo = {}
+    for project in graphql(LINKED_QUERY, org=ORG)["organization"]["projectsV2"]["nodes"]:
+        if project["closed"]:
+            continue
+        for repo in project["repositories"]["nodes"]:
+            projects_by_repo.setdefault(repo["nameWithOwner"], []).append(project)
+
+    added = 0
+    after = None
+    while True:
+        kinds = "" if ADD_PULL_REQUESTS else " is:issue"
+        page = graphql(NEW_CONTENT_QUERY, q=f"org:{ORG}{kinds} created:>={window_start}",
+                       after=after)["search"]
+        for content in page["nodes"]:
+            if not content or content["id"] in state["done"]:
+                continue
+            status = (content.get("status") or {}).get("name")
+            for project in projects_by_repo.get(content["repository"]["nameWithOwner"], []):
+                added += 1
+                if DRY_RUN:
+                    continue
+                item = graphql(ADD_ITEM, project=project["id"],
+                               content=content["id"])["addProjectV2ItemById"]["item"]
+                board = (item["fieldValueByName"] or {}).get("name")
+                stage = ISSUE_STAGE.get(status)
+                options = {o["name"]: o["id"] for o in (project["field"] or {}).get("options", [])}
+                target = BOARD_FOR_STAGE.get(stage)
+                untouched = board in (None, "To Do")
+                if stage and untouched and BOARD_STAGE.get(board) != stage and target in options:
+                    graphql(SET_BOARD, project=project["id"], item=item["id"],
+                            field=project["field"]["id"], option=options[target])
+            state["done"][content["id"]] = iso(now)
+        if not page["pageInfo"]["hasNextPage"]:
+            break
+        after = page["pageInfo"]["endCursor"]
+
+    # Forget handled items once they fall out of the look-back window.
+    cutoff = iso(now - timedelta(seconds=2 * ADD_OVERLAP_SECONDS))
+    state["done"] = {k: v for k, v in state["done"].items() if v >= cutoff}
+    state["since"] = iso(now)
+    print(f"auto-add: {added} item(s) {'would be added' if DRY_RUN else 'added'}")
+
+
+def load_json(path):
     try:
-        with open(SNAPSHOT) as f:
-            snapshot = json.load(f)
+        with open(path) as f:
+            return json.load(f)
     except FileNotFoundError:
-        snapshot = {}
+        return {}
+
+
+def save_json(path, data):
+    os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+    with open(path, "w") as f:
+        json.dump(data, f)
+
+
+def main():
+    snapshot, added = load_json(SNAPSHOT), load_json(ADDED)
     print(f"dry run: {DRY_RUN}, snapshot entries: {len(snapshot)}")
     for i in range(ITERATIONS):
         if i:
             time.sleep(INTERVAL)
+        add_pass(added)
+        save_json(ADDED, added)
         sync_pass(snapshot)
-        os.makedirs(os.path.dirname(SNAPSHOT) or ".", exist_ok=True)
-        with open(SNAPSHOT, "w") as f:
-            json.dump(snapshot, f)
+        save_json(SNAPSHOT, snapshot)
 
 
 if __name__ == "__main__":

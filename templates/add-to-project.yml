@@ -1,0 +1,102 @@
+name: Add to project
+
+on:
+  issues:
+    types: [opened, reopened, transferred, closed, status_changed]
+  pull_request:
+    types: [opened, reopened]
+
+env:
+  PROJECT_URL: https://github.com/orgs/wokaio/projects/3
+
+jobs:
+  add-to-project:
+    name: Add to project and sync status
+    runs-on: ubuntu-latest
+    steps:
+      - id: add
+        uses: actions/add-to-project@v2.0.1
+        with:
+          project-url: ${{ env.PROJECT_URL }}
+          github-token: ${{ secrets.ADD_TO_PROJECT_PAT }}
+
+      # Issue status -> project Status. Both sides are compared by group, so an
+      # item is only written when the two disagree on the stage of work
+      # (e.g. project "Testing" and issue "In review" already agree).
+      # The reverse direction runs on a schedule from the central sync workflow.
+      - name: Sync project Status from issue status
+        if: github.event_name == 'issues' && steps.add.outputs.itemId != ''
+        env:
+          GH_TOKEN: ${{ secrets.ADD_TO_PROJECT_PAT }}
+          ITEM_ID: ${{ steps.add.outputs.itemId }}
+        run: |
+          set -euo pipefail
+          issue_status=$(jq -r '.issue.status.name // .issue.status // empty' "$GITHUB_EVENT_PATH")
+          if [ -z "$issue_status" ]; then
+            echo "Issue has no repository status; nothing to sync."
+            exit 0
+          fi
+
+          issue_group() {
+            case "$1" in
+              Draft|Backlog|Todo) echo todo ;;
+              "In progress") echo doing ;;
+              "In review") echo review ;;
+              Done|"Not planned"|Duplicate) echo done ;;
+            esac
+          }
+          project_group() {
+            case "$1" in
+              "To Do") echo todo ;;
+              "In Progress") echo doing ;;
+              Resolved|Testing) echo review ;;
+              Done) echo done ;;
+            esac
+          }
+          declare -A target=([todo]="To Do" [doing]="In Progress" [review]="Resolved" [done]="Done")
+
+          want_group=$(issue_group "$issue_status")
+          if [ -z "$want_group" ]; then
+            echo "Unmapped issue status '$issue_status'; skipping."
+            exit 0
+          fi
+
+          owner=$(echo "$PROJECT_URL" | cut -d/ -f5)
+          number=$(echo "$PROJECT_URL" | cut -d/ -f7)
+          data=$(gh api graphql -f query='
+            query($owner: String!, $number: Int!, $item: ID!) {
+              organization(login: $owner) {
+                projectV2(number: $number) {
+                  id
+                  field(name: "Status") {
+                    ... on ProjectV2SingleSelectField { id options { id name } }
+                  }
+                }
+              }
+              node(id: $item) {
+                ... on ProjectV2Item {
+                  fieldValueByName(name: "Status") {
+                    ... on ProjectV2ItemFieldSingleSelectValue { name }
+                  }
+                }
+              }
+            }' -f owner="$owner" -F number="$number" -f item="$ITEM_ID")
+
+          current=$(echo "$data" | jq -r '.data.node.fieldValueByName.name // ""')
+          if [ "$(project_group "$current")" = "$want_group" ]; then
+            echo "Project Status '$current' already matches issue status '$issue_status'."
+            exit 0
+          fi
+
+          want=${target[$want_group]}
+          project_id=$(echo "$data" | jq -r '.data.organization.projectV2.id')
+          field_id=$(echo "$data" | jq -r '.data.organization.projectV2.field.id')
+          option_id=$(echo "$data" | jq -r --arg w "$want" '.data.organization.projectV2.field.options[] | select(.name == $w) | .id')
+          if [ -z "$option_id" ]; then
+            echo "::warning::Project has no Status option '$want'."
+            exit 0
+          fi
+
+          gh project item-edit --id "$ITEM_ID" --project-id "$project_id" \
+            --field-id "$field_id" --single-select-option-id "$option_id"
+          echo "Project Status: '${current:-<empty>}' -> '$want' (issue status '$issue_status')"

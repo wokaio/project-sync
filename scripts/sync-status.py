@@ -54,9 +54,9 @@ PROJECTS = [int(p) for p in os.environ["PROJECTS"].split()]
 SNAPSHOT = os.environ.get("SNAPSHOT", "state/snapshot.json")
 ADDED = os.environ.get("ADDED", "state/added.json")
 ADD_PULL_REQUESTS = os.environ.get("ADD_PULL_REQUESTS", "false") == "true"
-# Search results can lag behind creation; look back this far on every pass
-# and skip items already handled.
-ADD_OVERLAP_SECONDS = 600
+# Look back this far on every pass, skipping items already handled, so an
+# item created while a run was starting or failing is still picked up.
+ADD_OVERLAP_SECONDS = 1800
 DRY_RUN = os.environ.get("DRY_RUN", "true") == "true"
 ITERATIONS = int(os.environ.get("ITERATIONS", "1"))
 INTERVAL = int(os.environ.get("INTERVAL", "60"))
@@ -126,13 +126,16 @@ query($org: String!) {
   }
 }"""
 
+# Read each linked repository directly: search does not return private
+# repositories' issues for the fine-grained token the workflow uses.
 NEW_CONTENT_QUERY = """
-query($q: String!, $after: String) {
-  search(type: ISSUE, query: $q, first: 100, after: $after) {
-    pageInfo { hasNextPage endCursor }
-    nodes {
-      ... on Issue { id status { name } repository { nameWithOwner } }
-      ... on PullRequest { id repository { nameWithOwner } }
+query($owner: String!, $name: String!) {
+  repository(owner: $owner, name: $name) {
+    issues(first: 30, orderBy: {field: CREATED_AT, direction: DESC}) {
+      nodes { id createdAt status { name } }
+    }
+    pullRequests(first: 30, orderBy: {field: CREATED_AT, direction: DESC}) {
+      nodes { id createdAt }
     }
   }
 }"""
@@ -277,16 +280,17 @@ def add_pass(state):
             projects_by_repo.setdefault(repo["nameWithOwner"], []).append(project)
 
     added = 0
-    after = None
-    while True:
-        kinds = "" if ADD_PULL_REQUESTS else " is:issue"
-        page = graphql(NEW_CONTENT_QUERY, q=f"org:{ORG}{kinds} created:>={window_start}",
-                       after=after)["search"]
-        for content in page["nodes"]:
-            if not content or content["id"] in state["done"]:
+    for repo_name, projects in projects_by_repo.items():
+        owner, name = repo_name.split("/")
+        repo = graphql(NEW_CONTENT_QUERY, owner=owner, name=name)["repository"]
+        contents = repo["issues"]["nodes"]
+        if ADD_PULL_REQUESTS:
+            contents += repo["pullRequests"]["nodes"]
+        for content in contents:
+            if content["createdAt"] < window_start or content["id"] in state["done"]:
                 continue
             status = (content.get("status") or {}).get("name")
-            for project in projects_by_repo.get(content["repository"]["nameWithOwner"], []):
+            for project in projects:
                 added += 1
                 if DRY_RUN:
                     continue
@@ -301,9 +305,6 @@ def add_pass(state):
                     graphql(SET_BOARD, project=project["id"], item=item["id"],
                             field=project["field"]["id"], option=options[target])
             state["done"][content["id"]] = iso(now)
-        if not page["pageInfo"]["hasNextPage"]:
-            break
-        after = page["pageInfo"]["endCursor"]
 
     # Forget handled items once they fall out of the look-back window.
     cutoff = iso(now - timedelta(seconds=2 * ADD_OVERLAP_SECONDS))

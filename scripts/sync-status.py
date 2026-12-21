@@ -4,11 +4,12 @@
 Adding: each pass finds issues (and, if enabled, pull requests) created in
 the org since the last pass and adds them to every project their repository
 is linked to (a repository's Projects tab -> Link a project). A new issue
-that already has a status gets the matching board Status, but only while
-the card is empty or on the default "To Do", so a card someone already
-moved is left alone. A new card without a sprint goes into the sprint
-running today. Items removed from a board are not re-added, since
-only newly created ones are considered.
+that already has a status gets the matching board Status, and a pull request
+already merged or closed gets Done, but only while the card is empty or on
+the default "To Do", so a card someone already moved is left alone. A new
+card that is not done and has no sprint goes into the sprint running today.
+Items removed from a board are not re-added, since only newly created ones
+are considered.
 
 Sprints: on the first pass of each week (Monday, Vietnam time), every open
 project whose items changed during the past week gets the week's sprint if
@@ -158,7 +159,7 @@ query($owner: String!, $name: String!) {
       nodes { id createdAt status { name } }
     }
     pullRequests(first: 30, orderBy: {field: CREATED_AT, direction: DESC}) {
-      nodes { id createdAt }
+      nodes { id createdAt state }
     }
   }
 }"""
@@ -407,6 +408,9 @@ def add_pass(state):
             if content["createdAt"] < window_start or content["id"] in state["done"]:
                 continue
             status = (content.get("status") or {}).get("name")
+            # A pull request has no issue status: one already merged or closed is done.
+            stage = ISSUE_STAGE.get(status) or (
+                "done" if content.get("state") in ("MERGED", "CLOSED") else None)
             for project in projects:
                 added += 1
                 if DRY_RUN:
@@ -414,7 +418,6 @@ def add_pass(state):
                 item = graphql(ADD_ITEM, project=project["id"],
                                content=content["id"])["addProjectV2ItemById"]["item"]
                 board = (item["fieldValueByName"] or {}).get("name")
-                stage = ISSUE_STAGE.get(status)
                 options = {o["name"]: o["id"] for o in (project["field"] or {}).get("options", [])}
                 target = BOARD_FOR_STAGE.get(stage)
                 untouched = board in (None, "To Do")

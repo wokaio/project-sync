@@ -11,6 +11,13 @@ card that is not done and has no sprint goes into the sprint running today.
 Items removed from a board are not re-added, since only newly created ones
 are considered.
 
+Linking: when LINK_RULES is set, each run links repositories whose name
+matches a rule to that rule's project, so naming a new repository correctly is
+enough for its issues to reach the right board. A rule is an exact name, or a
+prefix when it ends with "*". Links are only ever added; a repository already
+linked anywhere is left alone. Unlinked repositories that start like
+LINK_WARN_PREFIX but match no rule are skipped and counted in the log.
+
 Sprints: on the first pass of each week (Monday, Vietnam time), every open
 project whose items changed during the past week gets the week's sprint if
 it has none yet ("Sprint N" -> "Sprint N+1", same length), and items of the
@@ -42,6 +49,11 @@ Env:
   GH_TOKEN       token that can read/write the org's projects and issues
   ORG            organization login (default: wokaio)
   PROJECTS       space-separated project numbers
+  LINK_RULES     space-separated name=project number, exact unless the name
+                 ends with "*", e.g. "fado_erp=10 fado_erp_woka_*=10"
+                 (default: empty, link nothing)
+  LINK_WARN_PREFIX  report how many unlinked repositories start with this but
+                 match no rule ("-" and "_" count as the same; default: none)
   SNAPSHOT       snapshot file path (default: state/snapshot.json)
   ADDED          auto-add state file path (default: state/added.json)
   SPRINTS        sprint state file path (default: state/sprints.json)
@@ -64,6 +76,9 @@ from datetime import date, datetime, timedelta, timezone
 
 ORG = os.environ.get("ORG", "wokaio")
 PROJECTS = [int(p) for p in os.environ["PROJECTS"].split()]
+LINK_RULES = [(name.lower(), int(number)) for name, _, number in
+              (rule.rpartition("=") for rule in os.environ.get("LINK_RULES", "").split())]
+LINK_WARN_PREFIX = os.environ.get("LINK_WARN_PREFIX", "").lower().replace("-", "_")
 SNAPSHOT = os.environ.get("SNAPSHOT", "state/snapshot.json")
 ADDED = os.environ.get("ADDED", "state/added.json")
 SPRINTS = os.environ.get("SPRINTS", "state/sprints.json")
@@ -147,6 +162,23 @@ query($org: String!) {
         repositories(first: 100) { nodes { nameWithOwner } }
       }
     }
+  }
+}"""
+
+REPOSITORIES_QUERY = """
+query($org: String!, $after: String) {
+  organization(login: $org) {
+    repositories(first: 100, after: $after) {
+      pageInfo { hasNextPage endCursor }
+      nodes { id name nameWithOwner isArchived projectsV2(first: 1) { totalCount } }
+    }
+  }
+}"""
+
+LINK_REPOSITORY = """
+mutation($project: ID!, $repository: ID!) {
+  linkProjectV2ToRepository(input: {projectId: $project, repositoryId: $repository}) {
+    repository { id }
   }
 }"""
 
@@ -351,6 +383,55 @@ def sync_pass(snapshot):
     print(f"{verb}: {totals['issue']} issue(s), {totals['board']} board item(s)")
 
 
+def link_target(name):
+    """Project number for a repository name: exact rule first, then longest prefix."""
+    name, best = name.lower(), None
+    for pattern, number in LINK_RULES:
+        if pattern == name:
+            return number
+        if pattern.endswith("*") and name.startswith(pattern[:-1]):
+            if best is None or len(pattern) > best[0]:
+                best = (len(pattern), number)
+    return best and best[1]
+
+
+def link_pass():
+    """Link repositories to projects by name, following LINK_RULES."""
+    if not LINK_RULES:
+        return
+    projects = {p["number"]: p for p in
+                graphql(LINKED_QUERY, org=ORG)["organization"]["projectsV2"]["nodes"]}
+    after, linked, unmatched = None, 0, 0
+    while True:
+        page = graphql(REPOSITORIES_QUERY, org=ORG, after=after)["organization"]["repositories"]
+        for repo in page["nodes"]:
+            if repo["isArchived"] or repo["projectsV2"]["totalCount"]:
+                continue
+            number = link_target(repo["name"])
+            if number is None:
+                name = repo["name"].lower().replace("-", "_")
+                if LINK_WARN_PREFIX and name.startswith(LINK_WARN_PREFIX):
+                    unmatched += 1
+                    if VERBOSE:
+                        print(f'  {repo["nameWithOwner"]} matches no rule')
+                continue
+            project = projects.get(number)
+            if not project or project["closed"]:
+                print(f"link: project {number} not found or closed")
+                continue
+            linked += 1
+            if VERBOSE:
+                print(f'  {repo["nameWithOwner"]} -> project {number}')
+            if not DRY_RUN:
+                graphql(LINK_REPOSITORY, project=project["id"], repository=repo["id"])
+        if not page["pageInfo"]["hasNextPage"]:
+            break
+        after = page["pageInfo"]["endCursor"]
+    print(f"link: {linked} repository(ies) {'would be linked' if DRY_RUN else 'linked'}")
+    if unmatched:
+        print(f"::warning::link: {unmatched} repository(ies) skipped, name matches no rule")
+
+
 def iso(moment):
     return moment.strftime("%Y-%m-%dT%H:%M:%SZ")
 
@@ -524,6 +605,10 @@ def main():
         if i:
             time.sleep(INTERVAL)
         if not i:
+            try:
+                link_pass()
+            except Exception as error:  # keep syncing even if linking fails
+                print(f"link: failed: {error}")
             try:
                 sprint_pass(sprints)
             except Exception as error:  # keep syncing even if the sprint step fails

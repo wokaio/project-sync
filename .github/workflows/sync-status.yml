@@ -52,7 +52,12 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.ADD_TO_PROJECT_PAT }}
           ORG: wokaio
-          PROJECTS: "3 9 11 12"
+          PROJECTS: "3 9 10 11 12"
+          # name=project number; "*" at the end means prefix. Once the
+          # fado_erp_member board exists, add its number to PROJECTS and add
+          # "fado_erp_zone_*=<number> fado_erp_mod_*=<number>" here.
+          LINK_RULES: "fado_erp=10 fado_erp_woka_*=10"
+          LINK_WARN_PREFIX: "fado_erp"
           ITERATIONS: ${{ inputs.iterations || '5' }}
           INTERVAL: "60"
           ADD_PULL_REQUESTS: "true"

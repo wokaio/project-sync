@@ -15,7 +15,8 @@ Linking: when LINK_RULES is set, each run links repositories whose name
 matches a rule to that rule's project, so naming a new repository correctly is
 enough for its issues to reach the right board. A rule is an exact name, or a
 prefix when it ends with "*". Links are only ever added; a repository already
-linked anywhere is left alone. Unlinked repositories that start like
+linked anywhere is left alone. If the token may not link, new issues of those
+repositories still go to the rule's project. Unlinked repositories that start like
 LINK_WARN_PREFIX but match no rule are skipped and counted in the log.
 
 Sprints: on the first pass of each week (Monday, Vietnam time), every open
@@ -383,6 +384,10 @@ def sync_pass(snapshot):
     print(f"{verb}: {totals['issue']} issue(s), {totals['board']} board item(s)")
 
 
+# Repository -> project number, for unlinked repositories that match a rule.
+MATCHED = {}
+
+
 def link_target(name):
     """Project number for a repository name: exact rule first, then longest prefix."""
     name, best = name.lower(), None
@@ -401,7 +406,8 @@ def link_pass():
         return
     projects = {p["number"]: p for p in
                 graphql(LINKED_QUERY, org=ORG)["organization"]["projectsV2"]["nodes"]}
-    after, linked, unmatched = None, 0, 0
+    MATCHED.clear()
+    after, linked, refused, unmatched = None, 0, 0, 0
     while True:
         page = graphql(REPOSITORIES_QUERY, org=ORG, after=after)["organization"]["repositories"]
         for repo in page["nodes"]:
@@ -419,15 +425,23 @@ def link_pass():
             if not project or project["closed"]:
                 print(f"link: project {number} not found or closed")
                 continue
-            linked += 1
+            MATCHED[repo["nameWithOwner"]] = number
             if VERBOSE:
                 print(f'  {repo["nameWithOwner"]} -> project {number}')
             if not DRY_RUN:
-                graphql(LINK_REPOSITORY, project=project["id"], repository=repo["id"])
+                try:
+                    graphql(LINK_REPOSITORY, project=project["id"], repository=repo["id"])
+                except RuntimeError as error:  # GitHub refused; add its items by name instead
+                    refused += 1
+                    reason = error
+                    continue
+            linked += 1
         if not page["pageInfo"]["hasNextPage"]:
             break
         after = page["pageInfo"]["endCursor"]
     print(f"link: {linked} repository(ies) {'would be linked' if DRY_RUN else 'linked'}")
+    if refused:
+        print(f"::warning::link: {refused} repository(ies) not linked, adding their items by name: {reason}")
     if unmatched:
         print(f"::warning::link: {unmatched} repository(ies) skipped, name matches no rule")
 
@@ -477,6 +491,9 @@ def add_pass(state):
             continue
         for repo in project["repositories"]["nodes"]:
             projects_by_repo.setdefault(repo["nameWithOwner"], []).append(project)
+        for repo_name, number in MATCHED.items():
+            if number == project["number"] and repo_name not in projects_by_repo:
+                projects_by_repo[repo_name] = [project]
 
     added = 0
     for repo_name, projects in projects_by_repo.items():

@@ -21,7 +21,7 @@ on:
         default: false
 
 concurrency:
-  group: sync-status
+  group: sync-status-dry-run-test
   cancel-in-progress: false
 
 permissions:
@@ -59,7 +59,21 @@ jobs:
           ITERATIONS: ${{ inputs.iterations || '5' }}
           INTERVAL: "60"
           ADD_PULL_REQUESTS: "true"
-        run: python3 scripts/sync-status.py
+        run: |
+          test "$DRY_RUN" = true
+          test "$CHAIN" = false
+          python3 - <<'PY'
+          import importlib.util, os, urllib.request
+          spec = importlib.util.spec_from_file_location("s", "scripts/sync-status.py")
+          s = importlib.util.module_from_spec(spec); spec.loader.exec_module(s)
+          print("check: token kind", os.environ["GH_TOKEN"].split("_")[0], os.environ["GH_TOKEN"].startswith("github_pat_"))
+          for n in ("fado_erp", "fado_erp_woka_zone_tenmien"):
+              try:
+                  print("check:", s.graphql('query($n:String!){viewer{login} repository(owner:"wokaio",name:$n){viewerPermission issues{totalCount} projectsV2(first:1){totalCount}}}', n=n))
+              except Exception as e:
+                  print("check: failed", e)
+          PY
+          python3 scripts/sync-status.py
 
       # A dry run must not advance the snapshot, or changes it saw would never
       # be copied once writing is turned on.
